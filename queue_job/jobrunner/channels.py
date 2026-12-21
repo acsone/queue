@@ -1,6 +1,7 @@
 # Copyright (c) 2015-2016 ACSONE SA/NV (<http://acsone.eu>)
 # Copyright 2015-2016 Camptocamp SA
 # License LGPL-3.0 or later (http://www.gnu.org/licenses/lgpl.html)
+import itertools
 import logging
 import weakref
 from abc import ABC, abstractmethod
@@ -349,6 +350,10 @@ class ChannelQueue:
         self._eta_queue.remove(job)
         self._queue.remove(job)
 
+    @property
+    def weight(self) -> int | None:
+        return None
+
     def pop(self, now):
         while self._eta_queue and self._eta_queue[0].eta <= now:
             eta_job = self._eta_queue.pop()
@@ -572,12 +577,21 @@ class Channel:
             return True
         return len(self._running) < self.capacity
 
-    def get_jobs_to_run(self, now):
-        """Get jobs that are ready to run in channel.
+    @property
+    def weight(self) -> int | None:
+        return self.capacity if self.capacity else None
 
-        This works by enqueuing jobs that are ready to run in children
-        channels, then yielding jobs from the channel queue until
-        ``capacity`` jobs are marked running in the channel.
+    def pop(self, now) -> ChannelJob | None:
+        """Get one job that is ready to run in channel."""
+        return next(self.get_jobs_to_run(now), None)
+
+    def get_jobs_to_run(self, now):
+        """Yield jobs that are ready to run in channel.
+
+        Job priority between the local queue and children channels depend on
+        the configured ChannelJobScheduler. Yielded jobs are marked as running
+        in this channel. Iteration stops when there are no available jobs or
+        the channel capacity of running jobs is reached.
 
         If the ``throttle`` option is set on the channel, then it yields
         no job until at least throttle seconds have elapsed since the previous
@@ -656,6 +670,8 @@ class ChannelJobScheduler(ABC):
     def create(cls, algo: str | None, channel: Channel) -> "ChannelJobScheduler":  # pylint: disable=method-required-super
         if algo is None or algo == "original":
             return OriginalChannelJobScheduler(channel)
+        elif algo == "weighted-round-robin":
+            return WeightedRoundRobinChannelJobScheduler(channel)
         else:
             raise RuntimeError(
                 f"Unsupported channel job scheduling algorithm: {algo!r}"
@@ -674,6 +690,46 @@ class OriginalChannelJobScheduler(ChannelJobScheduler):
 
     def pop(self, now) -> ChannelJob | None:
         return self._channel._queue.pop(now)
+
+
+class WeightedRoundRobinChannelJobScheduler(ChannelJobScheduler):
+    def __init__(self, channel: Channel):
+        self._channel = weakref.proxy(channel)
+        self._now = None
+        self._iterator = iter(self)  # TODO check for gc leak
+
+    def __iter__(self):
+        empty = 0
+        # Cycle through the channel local queue and children channels "forever".
+        # ChannelQueue and Channel both support `weight` and `pop(now)`.
+        # ChannelQueue has no weight so the channel local queue is consumed fully
+        # (on its turn) before comsuming children channels.
+        queues = [self._channel._queue, *self._channel.children.values()]
+        for q in itertools.cycle(queues):
+            w = q.weight
+            while w is None or w > 0:
+                # Yield up to 'weight' jobs from queue,
+                # or all jobs in the queue if it has no weight.
+                job = q.pop(self._now)
+                if not job:
+                    # Queue is empty, go to next one.
+                    empty += 1
+                    break
+                if w is not None:
+                    w -= 1
+                empty = 0
+                yield job
+            if empty >= len(queues):
+                # All queues were found empty, yield None to signal that condition.
+                empty = 0
+                yield None
+
+    def prepare(self, now) -> None:
+        return None
+
+    def pop(self, now) -> ChannelJob | None:
+        self._now = now
+        return next(self._iterator)
 
 
 def split_strip(s, sep, maxsplit=-1):
